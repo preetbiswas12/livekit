@@ -194,6 +194,9 @@ install_mongo() {
 
     if [ -f "$mongo_dir/bin/mongod" ]; then
         chmod +x "$mongo_dir/bin/mongod"
+        chmod +x "$mongo_dir/bin/mongos" 2>/dev/null
+        chmod +x "$mongo_dir/bin/mongosh" 2>/dev/null
+        chmod +x "$mongo_dir/bin/mongo" 2>/dev/null
         ln -sf "$mongo_dir/bin/mongod" "$INSTALL_DIR/mongod"
         [ -f "$mongo_dir/bin/mongosh" ] && ln -sf "$mongo_dir/bin/mongosh" "$INSTALL_DIR/mongosh"
         [ -f "$mongo_dir/bin/mongo" ] && ln -sf "$mongo_dir/bin/mongo" "$INSTALL_DIR/mongo"
@@ -275,12 +278,19 @@ start_minio() {
     local minio_cmd="minio"
     if [ -x "$INSTALL_DIR/minio" ]; then minio_cmd="$INSTALL_DIR/minio"; fi
 
-    # Try port 9000, fall back to 9002 if in use
-    local minio_port=9000
-    if ss -tlnp 2>/dev/null | grep -q ":${minio_port} "; then
-        warn "Port 9000 in use, trying 9002"
-        minio_port=9002
+    # Try ports 9000, 9002, 9004 until one works
+    local minio_port=""
+    for port in 9000 9002 9004; do
+        if ! (echo > /dev/tcp/localhost/$port) 2>/dev/null; then
+            minio_port=$port
+            break
+        fi
+    done
+    if [ -z "$minio_port" ]; then
+        err "All MinIO ports (9000, 9002, 9004) are in use."
+        return 1
     fi
+    info "Using MinIO port: $minio_port"
 
     MINIO_ROOT_USER="${MINIO_ACCESS_KEY:-minioadmin}" \
     MINIO_ROOT_PASSWORD="${MINIO_SECRET_KEY:-minioadmin}" \
