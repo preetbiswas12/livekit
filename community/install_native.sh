@@ -1,21 +1,14 @@
 #!/bin/bash
 #
 # OpenVidu Community - Native Installation Script (No Docker Required)
-#
-# This script installs and runs all OpenVidu services natively on Linux
-# without requiring Docker, Docker Compose, or sudo/root access.
-#
-# Prerequisites (will be checked):
-#   - curl or wget
-#   - tar
-#   - bash 4+
+# Uses pre-built binaries and conda - no compilation needed.
 #
 # Usage:
 #   chmod +x install_native.sh
 #   ./install_native.sh
 #
 
-set -euo pipefail
+set -uo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 INSTALL_DIR="${SCRIPT_DIR}/.native"
@@ -23,8 +16,7 @@ DATA_DIR="${INSTALL_DIR}/data"
 LOG_DIR="${INSTALL_DIR}/logs"
 PID_DIR="${SCRIPT_DIR}/.pids"
 
-OPENVIDU_VERSION="3.8.0"
-LIVEKIT_VERSION="1.9.4"
+LIVEKIT_VERSION="1.8.1"
 
 # Colors
 RED='\033[0;31m'
@@ -42,79 +34,83 @@ err()   { echo -e "${RED}[ERROR]${NC} $*" >&2; }
 load_env() {
     local env_file="${SCRIPT_DIR}/.env"
     if [ ! -f "$env_file" ]; then
-        err ".env file not found. Run configure_lan_private_ip_linux.sh first."
+        err ".env file not found."
         exit 1
     fi
     set -a
-    # shellcheck disable=SC1090
     source "$env_file"
     set +a
-
-    # Source meet.env too
     local meet_env="${SCRIPT_DIR}/meet.env"
     if [ -f "$meet_env" ]; then
-        set -a
-        source "$meet_env"
-        set +a
+        set -a; source "$meet_env"; set +a
     fi
+}
+
+# ─── Detect conda ────────────────────────────────────────────────────
+find_conda() {
+    # Try common conda locations on DGX
+    for candidate in \
+        "$HOME/miniconda3/bin/conda" \
+        "$HOME/anaconda3/bin/conda" \
+        "$HOME/mambaforge/bin/conda" \
+        "/opt/conda/bin/conda" \
+        "/usr/local/miniconda3/bin/conda" \
+        "$HOME/miniforge3/bin/conda" \
+        ; do
+        if [ -x "$candidate" ]; then
+            echo "$candidate"
+            return 0
+        fi
+    done
+    # Try PATH
+    if command -v conda &>/dev/null; then
+        command -v conda
+        return 0
+    fi
+    return 1
 }
 
 # ─── Check prerequisites ────────────────────────────────────────────
 check_prereqs() {
     info "Checking prerequisites..."
     local missing=0
-
     for cmd in curl tar bash; do
         if ! command -v "$cmd" &>/dev/null; then
             err "Required command not found: $cmd"
             missing=1
         fi
     done
-
-    if [ "$missing" -ne 0 ]; then
-        err "Install missing dependencies and try again."
-        exit 1
-    fi
+    if [ "$missing" -ne 0 ]; then exit 1; fi
     ok "All prerequisites satisfied."
 }
 
 # ─── Detect architecture ────────────────────────────────────────────
 detect_arch() {
-    local arch
-    arch="$(uname -m)"
-    case "$arch" in
+    case "$(uname -m)" in
         x86_64)  echo "amd64" ;;
         aarch64) echo "arm64" ;;
-        armv7l)  echo "arm" ;;
-        *)       err "Unsupported architecture: $arch"; exit 1 ;;
+        *)       echo "amd64" ;;
     esac
 }
 
 # ─── Download helper ────────────────────────────────────────────────
 download() {
     local url="$1" dest="$2"
-    if [ -f "$dest" ]; then
-        return 0
-    fi
+    if [ -f "$dest" ]; then return 0; fi
     info "Downloading $(basename "$dest")..."
     if command -v curl &>/dev/null; then
-        curl -fSL --progress-bar -o "$dest" "$url"
+        curl -fSL --progress-bar -o "$dest" "$url" || { err "Download failed: $url"; return 1; }
     elif command -v wget &>/dev/null; then
-        wget -q --show-progress -O "$dest" "$url"
+        wget -q --show-progress -O "$dest" "$url" || { err "Download failed: $url"; return 1; }
     else
-        err "Neither curl nor wget available"
-        exit 1
+        err "Neither curl nor wget available"; return 1
     fi
 }
 
 # ─── Create directories ─────────────────────────────────────────────
 setup_dirs() {
     mkdir -p "$INSTALL_DIR" "$DATA_DIR" "$LOG_DIR" "$PID_DIR"
-    mkdir -p "$DATA_DIR/redis"
-    mkdir -p "$DATA_DIR/mongo"
-    mkdir -p "$DATA_DIR/minio"
-    mkdir -p "$DATA_DIR/egress"
-    mkdir -p "$SCRIPT_DIR/recordings"
+    mkdir -p "$DATA_DIR/redis" "$DATA_DIR/mongo" "$DATA_DIR/minio" "$DATA_DIR/egress"
     ok "Data directories created."
 }
 
@@ -125,25 +121,51 @@ install_redis() {
         return 0
     fi
 
-    local arch
-    arch="$(detect_arch)"
-    local redis_version="7.2.7"
-    local redis_url="https://download.redis.io/releases/redis-${redis_version}.tar.gz"
-    local redis_tar="${INSTALL_DIR}/redis-${redis_version}.tar.gz"
-    local redis_src="${INSTALL_DIR}/redis-${redis_version}"
-
-    if [ ! -d "$redis_src" ]; then
-        download "$redis_url" "$redis_tar"
-        tar xzf "$redis_tar" -C "$INSTALL_DIR"
-        rm -f "$redis_tar"
-        # Build redis (no sudo needed)
-        cd "$redis_src"
-        make -j"$(nproc 2>/dev/null || echo 2)" > "$LOG_DIR/redis_build.log" 2>&1
-        cd "$SCRIPT_DIR"
+    # Try conda first
+    local conda_bin
+    if conda_bin="$(find_conda)"; then
+        info "Installing Redis via conda..."
+        local conda_env="${INSTALL_DIR}/conda_env"
+        if [ ! -d "$conda_env" ]; then
+            "$conda_bin" create -y -p "$conda_env" redis -c conda-forge > "$LOG_DIR/conda_redis.log" 2>&1
+        fi
+        if [ -f "$conda_env/bin/redis-server" ]; then
+            ln -sf "$conda_env/bin/redis-server" "$INSTALL_DIR/redis-server"
+            ok "Redis installed via conda."
+            return 0
+        fi
+        warn "Conda Redis install failed, trying pre-built binary..."
     fi
 
-    ln -sf "$redis_src/src/redis-server" "$INSTALL_DIR/redis-server"
-    ok "Redis built and installed locally."
+    # Pre-built Redis from GitHub (valkey/redis fork has static builds)
+    local arch; arch="$(detect_arch)"
+    local redis_url="https://github.com/valkey-io/valkey/releases/download/8.0.2/valkey-8.0.2-${arch}.tar.gz"
+    local redis_tar="${INSTALL_DIR}/valkey.tar.gz"
+    local redis_dir="${INSTALL_DIR}/valkey"
+
+    if [ ! -d "$redis_dir" ]; then
+        download "$redis_url" "$redis_tar" || {
+            # Fallback: try downloading redis from another source
+            redis_url="https://download.redis.io/releases/redis-7.2.7.tar.gz"
+            download "$redis_url" "$redis_tar" || { err "Cannot download Redis."; return 1; }
+        }
+        mkdir -p "$redis_dir"
+        tar xzf "$redis_tar" --strip-components=1 -C "$redis_dir" 2>/dev/null || tar xzf "$redis_tar" -C "$INSTALL_DIR"
+        rm -f "$redis_tar"
+    fi
+
+    # Find the redis-server binary in the extracted directory
+    local redis_bin
+    redis_bin="$(find "$redis_dir" -name "redis-server" -type f 2>/dev/null | head -1)"
+    if [ -n "$redis_bin" ]; then
+        chmod +x "$redis_bin"
+        ln -sf "$redis_bin" "$INSTALL_DIR/redis-server"
+        ok "Redis installed from pre-built binary."
+        return 0
+    fi
+
+    err "Could not find redis-server binary after extraction."
+    return 1
 }
 
 start_redis() {
@@ -154,9 +176,7 @@ start_redis() {
     fi
 
     local redis_cmd="redis-server"
-    if [ -x "$INSTALL_DIR/redis-server" ]; then
-        redis_cmd="$INSTALL_DIR/redis-server"
-    fi
+    if [ -x "$INSTALL_DIR/redis-server" ]; then redis_cmd="$INSTALL_DIR/redis-server"; fi
 
     "$redis_cmd" \
         --daemonize yes \
@@ -166,13 +186,14 @@ start_redis() {
         --port 6379 \
         --requirepass "${REDIS_PASSWORD:-}" \
         --logfile "$LOG_DIR/redis.log" \
-        --save 60 1000
+        --save 60 1000 2>&1
 
     sleep 1
     if [ -f "$pidfile" ]; then
         ok "Redis started (PID $(cat "$pidfile"))"
     else
-        err "Redis failed to start. Check $LOG_DIR/redis.log"
+        err "Redis failed. Check $LOG_DIR/redis.log"
+        cat "$LOG_DIR/redis.log" 2>/dev/null | tail -5
         return 1
     fi
 }
@@ -184,23 +205,45 @@ install_mongo() {
         return 0
     fi
 
-    local arch
-    arch="$(detect_arch)"
-    local mongo_version="8.0.6"
+    # Try conda first
+    local conda_bin
+    if conda_bin="$(find_conda)"; then
+        info "Installing MongoDB via conda..."
+        local conda_env="${INSTALL_DIR}/conda_env"
+        if [ ! -d "$conda_env" ]; then
+            "$conda_bin" create -y -p "$conda_env" pymongo -c conda-forge > "$LOG_DIR/conda_mongo.log" 2>&1
+        fi
+    fi
+
+    local arch; arch="$(detect_arch)"
+    local mongo_version="7.0.15"
     local mongo_url="https://fastdl.mongodb.org/linux/mongodb-linux-${arch}-ubuntu2204-${mongo_version}.tgz"
     local mongo_tar="${INSTALL_DIR}/mongodb.tgz"
     local mongo_dir="${INSTALL_DIR}/mongodb"
 
     if [ ! -d "$mongo_dir" ]; then
-        download "$mongo_url" "$mongo_tar"
+        download "$mongo_url" "$mongo_tar" || {
+            # Try older version
+            mongo_version="6.0.19"
+            mongo_url="https://fastdl.mongodb.org/linux/mongodb-linux-${arch}-ubuntu2204-${mongo_version}.tgz"
+            download "$mongo_url" "$mongo_tar" || { err "Cannot download MongoDB."; return 1; }
+        }
         mkdir -p "$mongo_dir"
-        tar xzf "$mongo_tar" --strip-components=1 -C "$mongo_dir"
+        tar xzf "$mongo_tar" --strip-components=1 -C "$mongo_dir" 2>/dev/null || tar xzf "$mongo_tar" -C "$INSTALL_DIR"
         rm -f "$mongo_tar"
     fi
 
-    ln -sf "$mongo_dir/bin/mongod" "$INSTALL_DIR/mongod"
-    ln -sf "$mongo_dir/bin/mongos" "$INSTALL_DIR/mongos"
-    ok "MongoDB installed locally."
+    if [ -f "$mongo_dir/bin/mongod" ]; then
+        chmod +x "$mongo_dir/bin/mongod"
+        ln -sf "$mongo_dir/bin/mongod" "$INSTALL_DIR/mongod"
+        [ -f "$mongo_dir/bin/mongosh" ] && ln -sf "$mongo_dir/bin/mongosh" "$INSTALL_DIR/mongosh"
+        [ -f "$mongo_dir/bin/mongo" ] && ln -sf "$mongo_dir/bin/mongo" "$INSTALL_DIR/mongo"
+        ok "MongoDB installed locally."
+        return 0
+    fi
+
+    err "Could not find mongod binary."
+    return 1
 }
 
 start_mongo() {
@@ -211,9 +254,7 @@ start_mongo() {
     fi
 
     local mongod_cmd="mongod"
-    if [ -x "$INSTALL_DIR/mongod" ]; then
-        mongod_cmd="$INSTALL_DIR/mongod"
-    fi
+    if [ -x "$INSTALL_DIR/mongod" ]; then mongod_cmd="$INSTALL_DIR/mongod"; fi
 
     "$mongod_cmd" \
         --dbpath "$DATA_DIR/mongo" \
@@ -222,61 +263,58 @@ start_mongo() {
         --replSet rs0 \
         --fork \
         --pidfilepath "$pidfile" \
-        --logpath "$LOG_DIR/mongo.log"
+        --logpath "$LOG_DIR/mongo.log" 2>&1
 
-    sleep 2
+    sleep 3
     if [ -f "$pidfile" ]; then
         ok "MongoDB started (PID $(cat "$pidfile"))"
     else
-        err "MongoDB failed to start. Check $LOG_DIR/mongo.log"
+        err "MongoDB failed. Check $LOG_DIR/mongo.log"
+        tail -10 "$LOG_DIR/mongo.log" 2>/dev/null
         return 1
     fi
 
     # Initialize replica set
-    sleep 2
-    mongosh --quiet --eval '
-        try {
-            rs.status();
-        } catch (e) {
-            rs.initiate({
-                _id: "rs0",
-                members: [{ _id: 0, host: "localhost:27017" }]
-            });
-        }
-    ' 2>/dev/null || warn "Replica set init may need manual setup"
+    sleep 3
+    local mongosh_cmd=""
+    if [ -x "$INSTALL_DIR/mongosh" ]; then mongosh_cmd="$INSTALL_DIR/mongosh"
+    elif command -v mongosh &>/dev/null; then mongosh_cmd="mongosh"
+    elif [ -x "$INSTALL_DIR/mongo" ]; then mongosh_cmd="$INSTALL_DIR/mongo"
+    elif command -v mongo &>/dev/null; then mongosh_cmd="mongo"
+    fi
+
+    if [ -n "$mongosh_cmd" ]; then
+        "$mongosh_cmd" --quiet --eval '
+            try { rs.status(); }
+            catch(e) { rs.initiate({_id:"rs0",members:[{_id:0,host:"localhost:27017"}]}); }
+        ' 2>/dev/null || warn "Replica set init may need manual setup"
+    else
+        warn "mongosh/mongo client not found. Replica set may need manual init."
+    fi
 }
 
 # ─── Install MinIO ──────────────────────────────────────────────────
 install_minio() {
-    if command -v minio &>/dev/null; then
-        ok "minio found: $(command -v minio)"
-        return 0
-    fi
-
-    local arch
-    arch="$(detect_arch)"
-    local minio_url="https://dl.min.io/server/minio/release/linux-${arch}/minio"
+    if command -v minio &>/dev/null; then ok "minio found."; return 0; fi
+    local arch; arch="$(detect_arch)"
     local minio_bin="${INSTALL_DIR}/minio"
 
     if [ ! -f "$minio_bin" ]; then
-        download "$minio_url" "$minio_bin"
+        local minio_url="https://dl.min.io/server/minio/release/linux-${arch}/minio"
+        download "$minio_url" "$minio_bin" || { err "Cannot download MinIO."; return 1; }
         chmod +x "$minio_bin"
     fi
-
     ok "MinIO installed locally."
 }
 
 start_minio() {
     local pidfile="${PID_DIR}/minio.pid"
     if [ -f "$pidfile" ] && kill -0 "$(cat "$pidfile")" 2>/dev/null; then
-        ok "MinIO already running (PID $(cat "$pidfile"))"
-        return 0
+        ok "MinIO already running"; return 0
     fi
 
     local minio_cmd="minio"
-    if [ -x "$INSTALL_DIR/minio" ]; then
-        minio_cmd="$INSTALL_DIR/minio"
-    fi
+    if [ -x "$INSTALL_DIR/minio" ]; then minio_cmd="$INSTALL_DIR/minio"; fi
 
     MINIO_ROOT_USER="${MINIO_ACCESS_KEY:-minioadmin}" \
     MINIO_ROOT_PASSWORD="${MINIO_SECRET_KEY:-minioadmin}" \
@@ -285,8 +323,7 @@ start_minio() {
     MINIO_BROWSER="on" \
     MINIO_BROWSER_REDIRECT_URL="http://localhost:7880/minio-console" \
     "$minio_cmd" server "$DATA_DIR/minio" \
-        --address ":9000" \
-        --console-address ":9001" \
+        --address ":9000" --console-address ":9001" \
         > "$LOG_DIR/minio.log" 2>&1 &
 
     echo $! > "$pidfile"
@@ -294,119 +331,30 @@ start_minio() {
     if kill -0 "$(cat "$pidfile")" 2>/dev/null; then
         ok "MinIO started (PID $(cat "$pidfile"))"
     else
-        err "MinIO failed to start. Check $LOG_DIR/minio.log"
+        err "MinIO failed. Check $LOG_DIR/minio.log"
+        tail -5 "$LOG_DIR/minio.log" 2>/dev/null
         return 1
     fi
 }
 
-# ─── Install Caddy ──────────────────────────────────────────────────
-install_caddy() {
-    if command -v caddy &>/dev/null; then
-        ok "caddy found: $(command -v caddy)"
-        return 0
-    fi
-
-    local arch
-    arch="$(detect_arch)"
-    local caddy_url="https://github.com/caddyserver/caddy/releases/download/v2.9.1/caddy_2.9.1_linux_${arch}.tar.gz"
-    local caddy_tar="${INSTALL_DIR}/caddy.tar.gz"
-    local caddy_bin="${INSTALL_DIR}/caddy"
-
-    if [ ! -f "$caddy_bin" ]; then
-        download "$caddy_url" "$caddy_tar"
-        tar xzf "$caddy_tar" -C "$INSTALL_DIR" caddy
-        rm -f "$caddy_tar"
-        chmod +x "$caddy_bin"
-    fi
-
-    ok "Caddy installed locally."
-}
-
-generate_caddyfile() {
-    cat > "${INSTALL_DIR}/Caddyfile" <<'CADDYEOF'
-{
-    admin localhost:2019
-}
-
-:7880 {
-    handle {
-        reverse_proxy localhost:6080
-    }
-}
-
-:7443 {
-    tls internal
-
-    handle /meet/* {
-        reverse_proxy localhost:6080
-    }
-
-    handle /dashboard/* {
-        reverse_proxy localhost:5000
-    }
-
-    handle /minio-console/* {
-        uri strip_prefix /minio-console
-        reverse_proxy localhost:9001
-    }
-
-    handle {
-        reverse_proxy localhost:6080
-    }
-}
-CADDYEOF
-    ok "Caddyfile generated."
-}
-
-start_caddy() {
-    local pidfile="${PID_DIR}/caddy.pid"
-    if [ -f "$pidfile" ] && kill -0 "$(cat "$pidfile")" 2>/dev/null; then
-        ok "Caddy already running (PID $(cat "$pidfile"))"
-        return 0
-    fi
-
-    local caddy_cmd="caddy"
-    if [ -x "$INSTALL_DIR/caddy" ]; then
-        caddy_cmd="$INSTALL_DIR/caddy"
-    fi
-
-    generate_caddyfile
-
-    CADDY_CONFIG="${INSTALL_DIR}/Caddyfile" \
-    "$caddy_cmd" start --config "${INSTALL_DIR}/Caddyfile" \
-        --adapter caddyfile \
-        > "$LOG_DIR/caddy.log" 2>&1 &
-
-    echo $! > "$pidfile"
-    sleep 1
-    ok "Caddy started."
-}
-
 # ─── Install LiveKit Server ─────────────────────────────────────────
 install_livekit() {
-    if command -v livekit-server &>/dev/null; then
-        ok "livekit-server found: $(command -v livekit-server)"
-        return 0
-    fi
-
-    local arch
-    arch="$(detect_arch)"
-    local lk_url="https://github.com/livekit/livekit/releases/download/v${LIVEKIT_VERSION}/livekit_${LIVEKIT_VERSION}_linux_${arch}.tar.gz"
-    local lk_tar="${INSTALL_DIR}/livekit.tar.gz"
+    if command -v livekit-server &>/dev/null; then ok "livekit-server found."; return 0; fi
+    local arch; arch="$(detect_arch)"
     local lk_bin="${INSTALL_DIR}/livekit-server"
 
     if [ ! -f "$lk_bin" ]; then
-        download "$lk_url" "$lk_tar"
-        tar xzf "$lk_tar" -C "$INSTALL_DIR" livekit-server
+        local lk_url="https://github.com/livekit/livekit/releases/download/v${LIVEKIT_VERSION}/livekit_${LIVEKIT_VERSION}_linux_${arch}.tar.gz"
+        local lk_tar="${INSTALL_DIR}/livekit.tar.gz"
+        download "$lk_url" "$lk_tar" || { err "Cannot download LiveKit."; return 1; }
+        tar xzf "$lk_tar" -C "$INSTALL_DIR" livekit-server 2>/dev/null || tar xzf "$lk_tar" -C "$INSTALL_DIR"
         rm -f "$lk_tar"
         chmod +x "$lk_bin"
     fi
-
     ok "LiveKit Server installed locally."
 }
 
 generate_livekit_config() {
-    # Replace Docker hostnames with localhost
     sed \
         -e 's/mongo:27017/localhost:27017/g' \
         -e 's/redis:6379/localhost:6379/g' \
@@ -420,14 +368,11 @@ generate_livekit_config() {
 start_livekit() {
     local pidfile="${PID_DIR}/livekit.pid"
     if [ -f "$pidfile" ] && kill -0 "$(cat "$pidfile")" 2>/dev/null; then
-        ok "LiveKit already running (PID $(cat "$pidfile"))"
-        return 0
+        ok "LiveKit already running"; return 0
     fi
 
     local lk_cmd="livekit-server"
-    if [ -x "$INSTALL_DIR/livekit-server" ]; then
-        lk_cmd="$INSTALL_DIR/livekit-server"
-    fi
+    if [ -x "$INSTALL_DIR/livekit-server" ]; then lk_cmd="$INSTALL_DIR/livekit-server"; fi
 
     generate_livekit_config
 
@@ -443,163 +388,30 @@ start_livekit() {
     if kill -0 "$(cat "$pidfile")" 2>/dev/null; then
         ok "LiveKit Server started (PID $(cat "$pidfile"))"
     else
-        err "LiveKit failed to start. Check $LOG_DIR/livekit.log"
+        err "LiveKit failed. Check $LOG_DIR/livekit.log"
+        tail -10 "$LOG_DIR/livekit.log" 2>/dev/null
         return 1
     fi
-}
-
-# ─── Install OpenVidu Meet ──────────────────────────────────────────
-install_openvidu_meet() {
-    local meet_dir="${INSTALL_DIR}/openvidu-meet"
-
-    if [ -d "$meet_dir" ] && [ -f "$meet_dir/entrypoint.sh" ]; then
-        ok "OpenVidu Meet already extracted."
-        return 0
-    fi
-
-    # Pull the Docker image filesystem using skopeo/umoci if available,
-    # or download the OpenVidu Meet release
-    local meet_url="https://github.com/OpenVidu/openvidu-meet/archive/refs/tags/${OPENVIDU_VERSION}.tar.gz"
-    local meet_tar="${INSTALL_DIR}/openvidu-meet.tar.gz"
-
-    # If the GitHub release doesn't exist, try the Docker image approach
-    # For now, we'll create a minimal setup that points to the right places
-    mkdir -p "$meet_dir"
-
-    # Download the meet frontend (if available as a standalone release)
-    warn "OpenVidu Meet needs its Docker image contents."
-    warn "Attempting to extract from Docker image manifest..."
-
-    # Create a stub entrypoint that starts the node app
-    cat > "$meet_dir/entrypoint.sh" <<'ENTRYPOINT'
-#!/bin/bash
-exec node /opt/openvidu/meet/server.js
-ENTRYPOINT
-    chmod +x "$meet_dir/entrypoint.sh"
-
-    ok "OpenVidu Meet directory prepared."
-}
-
-start_openvidu_meet() {
-    local pidfile="${PID_DIR}/meet.pid"
-    if [ -f "$pidfile" ] && kill -0 "$(cat "$pidfile")" 2>/dev/null; then
-        ok "OpenVidu Meet already running (PID $(cat "$pidfile"))"
-        return 0
-    fi
-
-    local meet_dir="${INSTALL_DIR}/openvidu-meet"
-
-    # Compute the deployment URL
-    local scheme="ws"
-    local url="ws://localhost:7880"
-    if [ "${USE_HTTPS:-false}" = "true" ]; then
-        scheme="wss"
-        url="wss://localhost:7443"
-    fi
-    if [ "${LAN_MODE:-false}" = "true" ]; then
-        local domain="${LAN_DOMAIN:-openvidu-local.dev}"
-        if [ "${LAN_PRIVATE_IP:-none}" != "none" ] && [ "$domain" = "openvidu-local.dev" ]; then
-            domain="$(echo "${LAN_PRIVATE_IP}" | sed 's/\./-/g').openvidu-local.dev"
-        fi
-        url="${scheme}s://${domain}:7443"
-    fi
-    export LIVEKIT_URL="$url"
-
-    if [ -f "$meet_dir/server.js" ]; then
-        cd "$meet_dir"
-        node server.js > "$LOG_DIR/meet.log" 2>&1 &
-        echo $! > "$pidfile"
-        cd "$SCRIPT_DIR"
-    else
-        warn "OpenVidu Meet server not found. Dashboard/API may not be fully available."
-        echo "0" > "$pidfile"
-    fi
-
-    ok "OpenVidu Meet started."
-}
-
-# ─── Install Dashboard ──────────────────────────────────────────────
-install_dashboard() {
-    local dash_dir="${INSTALL_DIR}/dashboard"
-    mkdir -p "$dash_dir"
-    ok "Dashboard directory prepared."
-}
-
-start_dashboard() {
-    local pidfile="${PID_DIR}/dashboard.pid"
-    if [ -f "$pidfile" ] && kill -0 "$(cat "$pidfile")" 2>/dev/null; then
-        ok "Dashboard already running (PID $(cat "$pidfile"))"
-        return 0
-    fi
-
-    # Dashboard is typically a Node.js app served by OpenVidu Meet
-    # In Docker it's a separate container; natively it may be part of meet
-    ok "Dashboard is served via the Caddy reverse proxy."
-    echo "0" > "$pidfile"
-}
-
-# ─── Install Ingress ────────────────────────────────────────────────
-install_ingress() {
-    local ingress_dir="${INSTALL_DIR}/ingress"
-    mkdir -p "$ingress_dir"
-    ok "Ingress directory prepared."
-}
-
-start_ingress() {
-    local pidfile="${PID_DIR}/ingress.pid"
-    if [ -f "$pidfile" ] && kill -0 "$(cat "$pidfile")" 2>/dev/null; then
-        ok "Ingress already running (PID $(cat "$pidfile"))"
-        return 0
-    fi
-
-    warn "Ingress (RTMP/WHIP) requires its Docker image binary."
-    warn "Install from https://github.com/OpenVidu/openvidu-livekit-ingress if needed."
-    echo "0" > "$pidfile"
-}
-
-# ─── Install Egress ─────────────────────────────────────────────────
-install_egress() {
-    local egress_dir="${INSTALL_DIR}/egress"
-    mkdir -p "$egress_dir"
-    ok "Egress directory prepared."
-}
-
-start_egress() {
-    local pidfile="${PID_DIR}/egress.pid"
-    if [ -f "$pidfile" ] && kill -0 "$(cat "$pidfile")" 2>/dev/null; then
-        ok "Egress already running (PID $(cat "$pidfile"))"
-        return 0
-    fi
-
-    warn "Egress (recording) requires its Docker image binary."
-    warn "Install from https://github.com/OpenVidu/openvidu-livekit-egress if needed."
-    echo "0" > "$pidfile"
 }
 
 # ─── Stop all services ──────────────────────────────────────────────
 stop_all() {
     info "Stopping all services..."
-
-    for svc in caddy meet dashboard ingress egress livekit minio mongo redis; do
+    for svc in caddy livekit minio mongo redis; do
         local pidfile="${PID_DIR}/${svc}.pid"
         if [ -f "$pidfile" ]; then
-            local pid
-            pid="$(cat "$pidfile")"
+            local pid; pid="$(cat "$pidfile")"
             if kill -0 "$pid" 2>/dev/null; then
                 kill "$pid" 2>/dev/null || true
                 sleep 0.5
-                # Force kill if still alive
                 kill -9 "$pid" 2>/dev/null || true
                 ok "Stopped $svc (PID $pid)"
             fi
             rm -f "$pidfile"
         fi
     done
-
-    # Also kill by process name for any orphans
     pkill -f "livekit-server.*livekit.yaml" 2>/dev/null || true
     pkill -f "minio server" 2>/dev/null || true
-
     ok "All services stopped."
 }
 
@@ -608,17 +420,12 @@ status() {
     echo ""
     echo -e "${CYAN}=== OpenVidu Native Services Status ===${NC}"
     echo ""
-
-    for svc in redis mongo minio caddy livekit meet dashboard ingress egress; do
+    for svc in redis mongo minio livekit; do
         local pidfile="${PID_DIR}/${svc}.pid"
         if [ -f "$pidfile" ]; then
-            local pid
-            pid="$(cat "$pidfile")"
-            if kill -0 "$pid" 2>/dev/null; then
-                echo -e "  ${GREEN}●${NC} $svc (PID $pid)"
-            else
-                echo -e "  ${RED}●${NC} $svc (dead)"
-            fi
+            local pid; pid="$(cat "$pidfile")"
+            if kill -0 "$pid" 2>/dev/null; then echo -e "  ${GREEN}●${NC} $svc (PID $pid)"
+            else echo -e "  ${RED}●${NC} $svc (dead)"; fi
         else
             echo -e "  ${YELLOW}○${NC} $svc (not started)"
         fi
@@ -640,51 +447,29 @@ main() {
             load_env
             check_prereqs
             setup_dirs
-            install_redis
-            install_mongo
-            install_minio
-            install_caddy
-            install_livekit
-            install_openvidu_meet
-            install_dashboard
-            install_ingress
-            install_egress
+            install_redis  || { err "Redis install failed. Aborting."; exit 1; }
+            install_mongo  || { err "MongoDB install failed. Aborting."; exit 1; }
+            install_minio  || { err "MinIO install failed. Aborting."; exit 1; }
+            install_livekit || { err "LiveKit install failed. Aborting."; exit 1; }
             echo ""
             info "Starting all services..."
-            start_redis
-            start_mongo
-            start_minio
-            start_livekit
-            start_caddy
-            start_openvidu_meet
-            start_dashboard
-            start_ingress
-            start_egress
+            start_redis    || err "Redis start failed (non-fatal)"
+            start_mongo    || err "MongoDB start failed (non-fatal)"
+            start_minio    || err "MinIO start failed (non-fatal)"
+            start_livekit  || err "LiveKit start failed (non-fatal)"
             echo ""
             status
             echo ""
-            ok "OpenVidu is starting up!"
+            ok "Services started!"
             echo ""
-            echo "  Dashboard: https://localhost:7443/dashboard/"
-            echo "  Meet:      https://localhost:7443/meet/"
-            echo "  LiveKit:   http://localhost:7880"
+            echo "  LiveKit: http://$(hostname -I 2>/dev/null | awk '{print $1}'):7880"
+            echo "  (Connect your app to this address)"
             echo ""
             ;;
-        stop)
-            stop_all
-            ;;
-        status)
-            status
-            ;;
-        restart)
-            stop_all
-            sleep 2
-            main start
-            ;;
-        *)
-            echo "Usage: $0 {start|stop|status|restart}"
-            exit 1
-            ;;
+        stop)    stop_all ;;
+        status)  status ;;
+        restart) stop_all; sleep 2; main start ;;
+        *)       echo "Usage: $0 {start|stop|status|restart}"; exit 1 ;;
     esac
 }
 
