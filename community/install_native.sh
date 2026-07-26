@@ -1,7 +1,7 @@
 #!/bin/bash
 #
 # OpenVidu Community - Native Installation Script (No Docker Required)
-# Uses pre-built binaries and conda - no compilation needed.
+# Uses pre-built single-binary downloads. No compilation, no sudo needed.
 #
 # Usage:
 #   chmod +x install_native.sh
@@ -17,6 +17,7 @@ LOG_DIR="${INSTALL_DIR}/logs"
 PID_DIR="${SCRIPT_DIR}/.pids"
 
 LIVEKIT_VERSION="1.8.1"
+DRAGONFLY_VERSION="v1.39.0"
 
 # Colors
 RED='\033[0;31m'
@@ -33,59 +34,34 @@ err()   { echo -e "${RED}[ERROR]${NC} $*" >&2; }
 # ─── Load environment ────────────────────────────────────────────────
 load_env() {
     local env_file="${SCRIPT_DIR}/.env"
-    if [ ! -f "$env_file" ]; then
-        err ".env file not found."
-        exit 1
-    fi
-    set -a
-    source "$env_file"
-    set +a
+    if [ ! -f "$env_file" ]; then err ".env file not found."; exit 1; fi
+    set -a; source "$env_file"; set +a
     local meet_env="${SCRIPT_DIR}/meet.env"
-    if [ -f "$meet_env" ]; then
-        set -a; source "$meet_env"; set +a
-    fi
-}
-
-# ─── Detect conda ────────────────────────────────────────────────────
-find_conda() {
-    # Try common conda locations on DGX
-    for candidate in \
-        "$HOME/miniconda3/bin/conda" \
-        "$HOME/anaconda3/bin/conda" \
-        "$HOME/mambaforge/bin/conda" \
-        "/opt/conda/bin/conda" \
-        "/usr/local/miniconda3/bin/conda" \
-        "$HOME/miniforge3/bin/conda" \
-        ; do
-        if [ -x "$candidate" ]; then
-            echo "$candidate"
-            return 0
-        fi
-    done
-    # Try PATH
-    if command -v conda &>/dev/null; then
-        command -v conda
-        return 0
-    fi
-    return 1
+    if [ -f "$meet_env" ]; then set -a; source "$meet_env"; set +a; fi
 }
 
 # ─── Check prerequisites ────────────────────────────────────────────
 check_prereqs() {
     info "Checking prerequisites..."
-    local missing=0
     for cmd in curl tar bash; do
         if ! command -v "$cmd" &>/dev/null; then
             err "Required command not found: $cmd"
-            missing=1
+            exit 1
         fi
     done
-    if [ "$missing" -ne 0 ]; then exit 1; fi
     ok "All prerequisites satisfied."
 }
 
 # ─── Detect architecture ────────────────────────────────────────────
 detect_arch() {
+    case "$(uname -m)" in
+        x86_64)  echo "x86_64" ;;
+        aarch64) echo "aarch64" ;;
+        *)       echo "x86_64" ;;
+    esac
+}
+
+detect_arch_deb() {
     case "$(uname -m)" in
         x86_64)  echo "amd64" ;;
         aarch64) echo "arm64" ;;
@@ -96,12 +72,13 @@ detect_arch() {
 # ─── Download helper ────────────────────────────────────────────────
 download() {
     local url="$1" dest="$2"
-    if [ -f "$dest" ]; then return 0; fi
+    if [ -f "$dest" ]; then ok "Already downloaded: $(basename "$dest")"; return 0; fi
     info "Downloading $(basename "$dest")..."
+    info "  URL: $url"
     if command -v curl &>/dev/null; then
-        curl -fSL --progress-bar -o "$dest" "$url" || { err "Download failed: $url"; return 1; }
+        curl -fSL --progress-bar -o "$dest" "$url"
     elif command -v wget &>/dev/null; then
-        wget -q --show-progress -O "$dest" "$url" || { err "Download failed: $url"; return 1; }
+        wget -q --show-progress -O "$dest" "$url"
     else
         err "Neither curl nor wget available"; return 1
     fi
@@ -110,90 +87,63 @@ download() {
 # ─── Create directories ─────────────────────────────────────────────
 setup_dirs() {
     mkdir -p "$INSTALL_DIR" "$DATA_DIR" "$LOG_DIR" "$PID_DIR"
-    mkdir -p "$DATA_DIR/redis" "$DATA_DIR/mongo" "$DATA_DIR/minio" "$DATA_DIR/egress"
+    mkdir -p "$DATA_DIR/dragonfly" "$DATA_DIR/mongo" "$DATA_DIR/minio"
     ok "Data directories created."
 }
 
-# ─── Install Redis ──────────────────────────────────────────────────
-install_redis() {
-    if command -v redis-server &>/dev/null; then
-        ok "redis-server found: $(command -v redis-server)"
+# ─── Install Dragonfly (Redis-compatible) ───────────────────────────
+install_dragonfly() {
+    if command -v dragonfly &>/dev/null; then
+        ok "dragonfly found: $(command -v dragonfly)"
+        return 0
+    fi
+    if [ -x "$INSTALL_DIR/dragonfly" ]; then
+        ok "dragonfly already installed."
         return 0
     fi
 
-    # Try conda first
-    local conda_bin
-    if conda_bin="$(find_conda)"; then
-        info "Installing Redis via conda..."
-        local conda_env="${INSTALL_DIR}/conda_env"
-        if [ ! -d "$conda_env" ]; then
-            "$conda_bin" create -y -p "$conda_env" redis -c conda-forge > "$LOG_DIR/conda_redis.log" 2>&1
-        fi
-        if [ -f "$conda_env/bin/redis-server" ]; then
-            ln -sf "$conda_env/bin/redis-server" "$INSTALL_DIR/redis-server"
-            ok "Redis installed via conda."
-            return 0
-        fi
-        warn "Conda Redis install failed, trying pre-built binary..."
-    fi
-
-    # Pre-built Redis from GitHub (valkey/redis fork has static builds)
     local arch; arch="$(detect_arch)"
-    local redis_url="https://github.com/valkey-io/valkey/releases/download/8.0.2/valkey-8.0.2-${arch}.tar.gz"
-    local redis_tar="${INSTALL_DIR}/valkey.tar.gz"
-    local redis_dir="${INSTALL_DIR}/valkey"
+    local df_url="https://github.com/dragonflydb/dragonfly/releases/download/${DRAGONFLY_VERSION}/dragonfly-${arch}.tar.gz"
+    local df_tar="${INSTALL_DIR}/dragonfly.tar.gz"
 
-    if [ ! -d "$redis_dir" ]; then
-        download "$redis_url" "$redis_tar" || {
-            # Fallback: try downloading redis from another source
-            redis_url="https://download.redis.io/releases/redis-7.2.7.tar.gz"
-            download "$redis_url" "$redis_tar" || { err "Cannot download Redis."; return 1; }
-        }
-        mkdir -p "$redis_dir"
-        tar xzf "$redis_tar" --strip-components=1 -C "$redis_dir" 2>/dev/null || tar xzf "$redis_tar" -C "$INSTALL_DIR"
-        rm -f "$redis_tar"
+    download "$df_url" "$df_tar" || { err "Failed to download Dragonfly."; return 1; }
+    tar xzf "$df_tar" -C "$INSTALL_DIR" dragonfly 2>/dev/null
+    rm -f "$df_tar"
+    chmod +x "$INSTALL_DIR/dragonfly"
+
+    if [ ! -x "$INSTALL_DIR/dragonfly" ]; then
+        err "Dragonfly binary not found after extraction."
+        return 1
     fi
 
-    # Find the redis-server binary in the extracted directory
-    local redis_bin
-    redis_bin="$(find "$redis_dir" -name "redis-server" -type f 2>/dev/null | head -1)"
-    if [ -n "$redis_bin" ]; then
-        chmod +x "$redis_bin"
-        ln -sf "$redis_bin" "$INSTALL_DIR/redis-server"
-        ok "Redis installed from pre-built binary."
-        return 0
-    fi
-
-    err "Could not find redis-server binary after extraction."
-    return 1
+    ok "Dragonfly installed (Redis-compatible)."
 }
 
-start_redis() {
-    local pidfile="${PID_DIR}/redis.pid"
+start_dragonfly() {
+    local pidfile="${PID_DIR}/dragonfly.pid"
     if [ -f "$pidfile" ] && kill -0 "$(cat "$pidfile")" 2>/dev/null; then
-        ok "Redis already running (PID $(cat "$pidfile"))"
+        ok "Dragonfly already running (PID $(cat "$pidfile"))"
         return 0
     fi
 
-    local redis_cmd="redis-server"
-    if [ -x "$INSTALL_DIR/redis-server" ]; then redis_cmd="$INSTALL_DIR/redis-server"; fi
+    local df_bin="$INSTALL_DIR/dragonfly"
+    if [ ! -x "$df_bin" ]; then err "Dragonfly binary not found."; return 1; fi
 
-    "$redis_cmd" \
-        --daemonize yes \
-        --pidfile "$pidfile" \
-        --dir "$DATA_DIR/redis" \
-        --bind 0.0.0.0 \
+    "$df_bin" \
+        --dbdir "$DATA_DIR/dragonfly" \
         --port 6379 \
-        --requirepass "${REDIS_PASSWORD:-}" \
-        --logfile "$LOG_DIR/redis.log" \
-        --save 60 1000 2>&1
+        --bind 0.0.0.0 \
+        --daemonize \
+        --pidfile "$pidfile" \
+        --logdir "$LOG_DIR" \
+        --requirepass "${REDIS_PASSWORD:-}" 2>&1
 
-    sleep 1
+    sleep 2
     if [ -f "$pidfile" ]; then
-        ok "Redis started (PID $(cat "$pidfile"))"
+        ok "Dragonfly started on port 6379 (PID $(cat "$pidfile"))"
     else
-        err "Redis failed. Check $LOG_DIR/redis.log"
-        cat "$LOG_DIR/redis.log" 2>/dev/null | tail -5
+        err "Dragonfly failed to start. Check logs in $LOG_DIR"
+        ls -la "$LOG_DIR"/*.log* 2>/dev/null | tail -5
         return 1
     fi
 }
@@ -204,15 +154,9 @@ install_mongo() {
         ok "mongod found: $(command -v mongod)"
         return 0
     fi
-
-    # Try conda first
-    local conda_bin
-    if conda_bin="$(find_conda)"; then
-        info "Installing MongoDB via conda..."
-        local conda_env="${INSTALL_DIR}/conda_env"
-        if [ ! -d "$conda_env" ]; then
-            "$conda_bin" create -y -p "$conda_env" pymongo -c conda-forge > "$LOG_DIR/conda_mongo.log" 2>&1
-        fi
+    if [ -x "$INSTALL_DIR/mongod" ]; then
+        ok "mongod already installed."
+        return 0
     fi
 
     local arch; arch="$(detect_arch)"
@@ -221,17 +165,17 @@ install_mongo() {
     local mongo_tar="${INSTALL_DIR}/mongodb.tgz"
     local mongo_dir="${INSTALL_DIR}/mongodb"
 
-    if [ ! -d "$mongo_dir" ]; then
-        download "$mongo_url" "$mongo_tar" || {
-            # Try older version
-            mongo_version="6.0.19"
-            mongo_url="https://fastdl.mongodb.org/linux/mongodb-linux-${arch}-ubuntu2204-${mongo_version}.tgz"
-            download "$mongo_url" "$mongo_tar" || { err "Cannot download MongoDB."; return 1; }
-        }
-        mkdir -p "$mongo_dir"
-        tar xzf "$mongo_tar" --strip-components=1 -C "$mongo_dir" 2>/dev/null || tar xzf "$mongo_tar" -C "$INSTALL_DIR"
-        rm -f "$mongo_tar"
+    download "$mongo_url" "$mongo_tar"
+    if [ $? -ne 0 ]; then
+        warn "MongoDB 7.0 download failed, trying 6.0.19..."
+        mongo_version="6.0.19"
+        mongo_url="https://fastdl.mongodb.org/linux/mongodb-linux-${arch}-ubuntu2204-${mongo_version}.tgz"
+        download "$mongo_url" "$mongo_tar" || { err "Failed to download MongoDB."; return 1; }
     fi
+
+    mkdir -p "$mongo_dir"
+    tar xzf "$mongo_tar" --strip-components=1 -C "$mongo_dir" 2>/dev/null || tar xzf "$mongo_tar" -C "$INSTALL_DIR"
+    rm -f "$mongo_tar"
 
     if [ -f "$mongo_dir/bin/mongod" ]; then
         chmod +x "$mongo_dir/bin/mongod"
@@ -242,7 +186,7 @@ install_mongo() {
         return 0
     fi
 
-    err "Could not find mongod binary."
+    err "mongod binary not found after extraction."
     return 1
 }
 
@@ -289,22 +233,22 @@ start_mongo() {
             catch(e) { rs.initiate({_id:"rs0",members:[{_id:0,host:"localhost:27017"}]}); }
         ' 2>/dev/null || warn "Replica set init may need manual setup"
     else
-        warn "mongosh/mongo client not found. Replica set may need manual init."
+        warn "No mongosh/mongo client found. Replica set may need manual init."
     fi
 }
 
 # ─── Install MinIO ──────────────────────────────────────────────────
 install_minio() {
     if command -v minio &>/dev/null; then ok "minio found."; return 0; fi
-    local arch; arch="$(detect_arch)"
+    if [ -x "$INSTALL_DIR/minio" ]; then ok "minio already installed."; return 0; fi
+
+    local arch; arch="$(detect_arch_deb)"
+    local minio_url="https://dl.min.io/server/minio/release/linux-amd64/minio"
     local minio_bin="${INSTALL_DIR}/minio"
 
-    if [ ! -f "$minio_bin" ]; then
-        local minio_url="https://dl.min.io/server/minio/release/linux-${arch}/minio"
-        download "$minio_url" "$minio_bin" || { err "Cannot download MinIO."; return 1; }
-        chmod +x "$minio_bin"
-    fi
-    ok "MinIO installed locally."
+    download "$minio_url" "$minio_bin" || { err "Failed to download MinIO."; return 1; }
+    chmod +x "$minio_bin"
+    ok "MinIO installed."
 }
 
 start_minio() {
@@ -340,18 +284,17 @@ start_minio() {
 # ─── Install LiveKit Server ─────────────────────────────────────────
 install_livekit() {
     if command -v livekit-server &>/dev/null; then ok "livekit-server found."; return 0; fi
-    local arch; arch="$(detect_arch)"
-    local lk_bin="${INSTALL_DIR}/livekit-server"
+    if [ -x "$INSTALL_DIR/livekit-server" ]; then ok "livekit-server already installed."; return 0; fi
 
-    if [ ! -f "$lk_bin" ]; then
-        local lk_url="https://github.com/livekit/livekit/releases/download/v${LIVEKIT_VERSION}/livekit_${LIVEKIT_VERSION}_linux_${arch}.tar.gz"
-        local lk_tar="${INSTALL_DIR}/livekit.tar.gz"
-        download "$lk_url" "$lk_tar" || { err "Cannot download LiveKit."; return 1; }
-        tar xzf "$lk_tar" -C "$INSTALL_DIR" livekit-server 2>/dev/null || tar xzf "$lk_tar" -C "$INSTALL_DIR"
-        rm -f "$lk_tar"
-        chmod +x "$lk_bin"
-    fi
-    ok "LiveKit Server installed locally."
+    local arch; arch="$(detect_arch)"
+    local lk_url="https://github.com/livekit/livekit/releases/download/v${LIVEKIT_VERSION}/livekit_${LIVEKIT_VERSION}_linux_${arch}.tar.gz"
+    local lk_tar="${INSTALL_DIR}/livekit.tar.gz"
+
+    download "$lk_url" "$lk_tar" || { err "Failed to download LiveKit."; return 1; }
+    tar xzf "$lk_tar" -C "$INSTALL_DIR" livekit-server 2>/dev/null || tar xzf "$lk_tar" -C "$INSTALL_DIR"
+    rm -f "$lk_tar"
+    chmod +x "$INSTALL_DIR/livekit-server"
+    ok "LiveKit Server installed."
 }
 
 generate_livekit_config() {
@@ -384,7 +327,7 @@ start_livekit() {
         > "$LOG_DIR/livekit.log" 2>&1 &
 
     echo $! > "$pidfile"
-    sleep 1
+    sleep 2
     if kill -0 "$(cat "$pidfile")" 2>/dev/null; then
         ok "LiveKit Server started (PID $(cat "$pidfile"))"
     else
@@ -397,7 +340,7 @@ start_livekit() {
 # ─── Stop all services ──────────────────────────────────────────────
 stop_all() {
     info "Stopping all services..."
-    for svc in caddy livekit minio mongo redis; do
+    for svc in livekit minio mongo dragonfly; do
         local pidfile="${PID_DIR}/${svc}.pid"
         if [ -f "$pidfile" ]; then
             local pid; pid="$(cat "$pidfile")"
@@ -420,7 +363,7 @@ status() {
     echo ""
     echo -e "${CYAN}=== OpenVidu Native Services Status ===${NC}"
     echo ""
-    for svc in redis mongo minio livekit; do
+    for svc in dragonfly mongo minio livekit; do
         local pidfile="${PID_DIR}/${svc}.pid"
         if [ -f "$pidfile" ]; then
             local pid; pid="$(cat "$pidfile")"
@@ -447,23 +390,30 @@ main() {
             load_env
             check_prereqs
             setup_dirs
-            install_redis  || { err "Redis install failed. Aborting."; exit 1; }
-            install_mongo  || { err "MongoDB install failed. Aborting."; exit 1; }
-            install_minio  || { err "MinIO install failed. Aborting."; exit 1; }
-            install_livekit || { err "LiveKit install failed. Aborting."; exit 1; }
+
             echo ""
-            info "Starting all services..."
-            start_redis    || err "Redis start failed (non-fatal)"
-            start_mongo    || err "MongoDB start failed (non-fatal)"
-            start_minio    || err "MinIO start failed (non-fatal)"
-            start_livekit  || err "LiveKit start failed (non-fatal)"
+            info "=== Installing services ==="
+            install_dragonfly || { err "Dragonfly install failed. Aborting."; exit 1; }
+            install_mongo     || { err "MongoDB install failed. Aborting."; exit 1; }
+            install_minio     || { err "MinIO install failed. Aborting."; exit 1; }
+            install_livekit   || { err "LiveKit install failed. Aborting."; exit 1; }
+
+            echo ""
+            info "=== Starting services ==="
+            start_dragonfly || err "Dragonfly start failed (non-fatal)"
+            start_mongo     || err "MongoDB start failed (non-fatal)"
+            start_minio     || err "MinIO start failed (non-fatal)"
+            start_livekit   || err "LiveKit start failed (non-fatal)"
+
             echo ""
             status
             echo ""
-            ok "Services started!"
+            ok "Done! LiveKit is running."
             echo ""
-            echo "  LiveKit: http://$(hostname -I 2>/dev/null | awk '{print $1}'):7880"
-            echo "  (Connect your app to this address)"
+            local dgx_ip
+            dgx_ip="$(hostname -I 2>/dev/null | awk '{print $1}')"
+            [ -z "$dgx_ip" ] && dgx_ip="<YOUR_DGX_IP>"
+            echo "  Connect your app to: ws://${dgx_ip}:7880"
             echo ""
             ;;
         stop)    stop_all ;;
