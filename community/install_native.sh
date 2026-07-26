@@ -138,20 +138,20 @@ start_dragonfly() {
     if [ ! -x "$df_bin" ]; then err "Dragonfly binary not found."; return 1; fi
 
     "$df_bin" \
-        --dbdir "$DATA_DIR/dragonfly" \
+        --dir "$DATA_DIR/dragonfly" \
         --port 6379 \
         --bind 0.0.0.0 \
-        --daemonize \
-        --pidfile "$pidfile" \
-        --logdir "$LOG_DIR" \
-        --requirepass "${REDIS_PASSWORD:-}" 2>&1
+        --log_dir "$LOG_DIR" \
+        --requirepass "${REDIS_PASSWORD:-}" \
+        > "$LOG_DIR/dragonfly.log" 2>&1 &
 
+    echo $! > "$pidfile"
     sleep 2
-    if [ -f "$pidfile" ]; then
+    if kill -0 "$(cat "$pidfile")" 2>/dev/null; then
         ok "Dragonfly started on port 6379 (PID $(cat "$pidfile"))"
     else
-        err "Dragonfly failed to start. Check logs in $LOG_DIR"
-        ls -la "$LOG_DIR"/*.log* 2>/dev/null | tail -5
+        err "Dragonfly failed to start. Check $LOG_DIR/dragonfly.log"
+        tail -10 "$LOG_DIR/dragonfly.log" 2>/dev/null
         return 1
     fi
 }
@@ -275,6 +275,13 @@ start_minio() {
     local minio_cmd="minio"
     if [ -x "$INSTALL_DIR/minio" ]; then minio_cmd="$INSTALL_DIR/minio"; fi
 
+    # Try port 9000, fall back to 9002 if in use
+    local minio_port=9000
+    if ss -tlnp 2>/dev/null | grep -q ":${minio_port} "; then
+        warn "Port 9000 in use, trying 9002"
+        minio_port=9002
+    fi
+
     MINIO_ROOT_USER="${MINIO_ACCESS_KEY:-minioadmin}" \
     MINIO_ROOT_PASSWORD="${MINIO_SECRET_KEY:-minioadmin}" \
     MINIO_DEFAULT_BUCKETS="openvidu-appdata" \
@@ -282,7 +289,7 @@ start_minio() {
     MINIO_BROWSER="on" \
     MINIO_BROWSER_REDIRECT_URL="http://localhost:7880/minio-console" \
     "$minio_cmd" server "$DATA_DIR/minio" \
-        --address ":9000" --console-address ":9001" \
+        --address ":${minio_port}" --console-address ":9001" \
         > "$LOG_DIR/minio.log" 2>&1 &
 
     echo $! > "$pidfile"
@@ -318,14 +325,33 @@ install_livekit() {
 }
 
 generate_livekit_config() {
-    sed \
-        -e 's/mongo:27017/localhost:27017/g' \
-        -e 's/redis:6379/localhost:6379/g' \
-        -e 's/host\.docker\.internal/localhost/g' \
-        -e 's/openvidu-meet:6080/localhost:6080/g' \
-        -e 's/openvidu:7880/localhost:7880/g' \
-        -e 's/minio:9000/localhost:9000/g' \
-        "${SCRIPT_DIR}/livekit.yaml" > "${INSTALL_DIR}/livekit.yaml"
+    # Generate a clean LiveKit config (no OpenVidu-specific fields)
+    local redis_pass="${REDIS_PASSWORD:-}"
+    cat > "${INSTALL_DIR}/livekit.yaml" <<YAMLEOF
+port: 7880
+bind_addresses:
+    - ""
+rtc:
+    tcp_port: 7881
+    port_range_start: 7900
+    port_range_end: 7999
+redis:
+    address: localhost:6379
+    username: ""
+    password: ${redis_pass}
+    db: 0
+    use_tls: false
+turn:
+    enabled: true
+    udp_port: 3478
+    relay_range_start: 40000
+    relay_range_end: 50000
+keys:
+    devkey: secret
+logging:
+    level: info
+    pion_level: warn
+YAMLEOF
 }
 
 start_livekit() {
