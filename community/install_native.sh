@@ -16,7 +16,7 @@ DATA_DIR="${INSTALL_DIR}/data"
 LOG_DIR="${INSTALL_DIR}/logs"
 PID_DIR="${SCRIPT_DIR}/.pids"
 
-LIVEKIT_VERSION="1.8.1"
+LIVEKIT_VERSION="1.13.4"
 DRAGONFLY_VERSION="v1.39.0"
 
 # Colors
@@ -107,12 +107,20 @@ install_dragonfly() {
     local df_tar="${INSTALL_DIR}/dragonfly.tar.gz"
 
     download "$df_url" "$df_tar" || { err "Failed to download Dragonfly."; return 1; }
-    tar xzf "$df_tar" -C "$INSTALL_DIR" dragonfly 2>/dev/null
+    tar xzf "$df_tar" -C "$INSTALL_DIR" 2>/dev/null
     rm -f "$df_tar"
-    chmod +x "$INSTALL_DIR/dragonfly"
+
+    # The binary is named dragonfly-x86_64 or dragonfly-aarch64 inside the tarball
+    local df_extracted
+    df_extracted="$(find "$INSTALL_DIR" -maxdepth 1 -name 'dragonfly-*' -type f 2>/dev/null | head -1)"
+    if [ -n "$df_extracted" ]; then
+        mv "$df_extracted" "$INSTALL_DIR/dragonfly"
+    fi
+    chmod +x "$INSTALL_DIR/dragonfly" 2>/dev/null
 
     if [ ! -x "$INSTALL_DIR/dragonfly" ]; then
-        err "Dragonfly binary not found after extraction."
+        err "Dragonfly binary not found after extraction. Contents of $INSTALL_DIR:"
+        ls -la "$INSTALL_DIR"
         return 1
     fi
 
@@ -161,16 +169,23 @@ install_mongo() {
 
     local arch; arch="$(detect_arch)"
     local mongo_version="7.0.15"
-    local mongo_url="https://fastdl.mongodb.org/linux/mongodb-linux-${arch}-ubuntu2204-${mongo_version}.tgz"
     local mongo_tar="${INSTALL_DIR}/mongodb.tgz"
     local mongo_dir="${INSTALL_DIR}/mongodb"
 
-    download "$mongo_url" "$mongo_tar"
-    if [ $? -ne 0 ]; then
-        warn "MongoDB 7.0 download failed, trying 6.0.19..."
-        mongo_version="6.0.19"
-        mongo_url="https://fastdl.mongodb.org/linux/mongodb-linux-${arch}-ubuntu2204-${mongo_version}.tgz"
-        download "$mongo_url" "$mongo_tar" || { err "Failed to download MongoDB."; return 1; }
+    # Try multiple OS targets for MongoDB
+    local mongo_url=""
+    for os in ubuntu2204 ubuntu2004 debian12; do
+        mongo_url="https://fastdl.mongodb.org/linux/mongodb-linux-${arch}-${os}-${mongo_version}.tgz"
+        info "Trying MongoDB from: $os"
+        if download "$mongo_url" "$mongo_tar" 2>/dev/null; then
+            break
+        fi
+        mongo_url=""
+    done
+
+    if [ -z "$mongo_url" ]; then
+        err "Failed to download MongoDB for any OS target."
+        return 1
     fi
 
     mkdir -p "$mongo_dir"
@@ -286,14 +301,19 @@ install_livekit() {
     if command -v livekit-server &>/dev/null; then ok "livekit-server found."; return 0; fi
     if [ -x "$INSTALL_DIR/livekit-server" ]; then ok "livekit-server already installed."; return 0; fi
 
-    local arch; arch="$(detect_arch)"
+    local arch; arch="$(detect_arch_deb)"  # amd64 or arm64
     local lk_url="https://github.com/livekit/livekit/releases/download/v${LIVEKIT_VERSION}/livekit_${LIVEKIT_VERSION}_linux_${arch}.tar.gz"
     local lk_tar="${INSTALL_DIR}/livekit.tar.gz"
 
     download "$lk_url" "$lk_tar" || { err "Failed to download LiveKit."; return 1; }
-    tar xzf "$lk_tar" -C "$INSTALL_DIR" livekit-server 2>/dev/null || tar xzf "$lk_tar" -C "$INSTALL_DIR"
+    tar xzf "$lk_tar" -C "$INSTALL_DIR" 2>/dev/null
     rm -f "$lk_tar"
-    chmod +x "$INSTALL_DIR/livekit-server"
+    chmod +x "$INSTALL_DIR/livekit-server" 2>/dev/null
+
+    if [ ! -x "$INSTALL_DIR/livekit-server" ]; then
+        err "livekit-server binary not found after extraction."
+        return 1
+    fi
     ok "LiveKit Server installed."
 }
 
